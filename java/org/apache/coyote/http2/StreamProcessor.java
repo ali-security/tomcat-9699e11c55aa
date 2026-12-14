@@ -63,6 +63,8 @@ class StreamProcessor extends AbstractProcessor implements NonPipeliningProcesso
     private final Lock processLock = new ReentrantLock();
     private final Http2UpgradeHandler handler;
     private final Stream stream;
+    // True while this processor is registered as a waiting processor. Only modified while holding processLock.
+    private volatile boolean waiting = false;
     private SendfileData sendfileData = null;
     private SendfileState sendfileState = null;
 
@@ -92,7 +94,14 @@ class StreamProcessor extends AbstractProcessor implements NonPipeliningProcesso
                  * replaced it should not be used for processing any further events. When it is known that processing is
                  * going to be a NO-OP, exit early.
                  */
-                if (!stream.equals(handler.getStream(stream.getIdAsInt()))) {
+                /*
+                 * The exception is a processor that is registered as a waiting processor (asynchronous processing).
+                 * A stream that is closed while it has an ERROR event waiting for an execution slot is replaced before
+                 * that event is processed. A waiting processor can only complete its clean-up (remove itself from the
+                 * waiting processors and recycle itself) by processing an event so it must not ignore events just
+                 * because the stream has been replaced.
+                 */
+                if (!waiting && !stream.equals(handler.getStream(stream.getIdAsInt()))) {
                     return;
                 }
                 // HTTP/2 equivalent of AbstractConnectionHandler#process() without the
@@ -102,8 +111,10 @@ class StreamProcessor extends AbstractProcessor implements NonPipeliningProcesso
                     state = process(socketWrapper, event);
 
                     if (state == SocketState.LONG) {
+                        waiting = true;
                         handler.getProtocol().getHttp11Protocol().addWaitingProcessor(this);
                     } else if (state == SocketState.CLOSED) {
+                        waiting = false;
                         handler.getProtocol().getHttp11Protocol().removeWaitingProcessor(this);
                         if (!stream.isInputFinished() && getErrorState().isIoAllowed()) {
                             // The request has been processed but the request body has not been
@@ -147,6 +158,8 @@ class StreamProcessor extends AbstractProcessor implements NonPipeliningProcesso
                     state = SocketState.CLOSED;
                 } finally {
                     if (state == SocketState.CLOSED) {
+                        // Includes the exception path. A recycled processor must not process any further events.
+                        waiting = false;
                         /*
                          * Recycle this processor before the stream is recycled as recycling the stream will add the
                          * request and the response to the pool for re-use (if re-use is enabled) and the request
@@ -424,6 +437,11 @@ class StreamProcessor extends AbstractProcessor implements NonPipeliningProcesso
     @Override
     protected String getProtocolRequestId() {
         return stream.getIdAsString();
+    }
+
+
+    Stream getStream() {
+        return stream;
     }
 
 
